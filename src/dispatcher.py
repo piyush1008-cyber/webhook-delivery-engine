@@ -99,3 +99,19 @@ class WebhookDispatcher:
         event.status = EventStatus.DEAD_LETTER
         self.storage.save_event(event)
         return False
+
+    def replay_dead_letter(self, event_id: str, secret_override: Optional[str] = None) -> bool:
+        """Re-queue and dispatch a dead-lettered webhook event by event_id."""
+        dlq_events = self.storage.get_dead_letter_events()
+        target = next((ev for ev in dlq_events if ev.event_id == event_id), None)
+        if target is None:
+            return False
+
+        if secret_override is not None:
+            target.secret = secret_override
+        target.status = EventStatus.PENDING
+        target.attempts_count = 0
+        target.last_error = None
+        target.last_response_status = None
+        self.storage.save_event(target)
+        return self.dispatch(target)

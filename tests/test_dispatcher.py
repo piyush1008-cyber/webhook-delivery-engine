@@ -73,3 +73,39 @@ def test_dispatcher_exhaustion_into_dlq(tmp_path):
     dlq_list = storage.get_dead_letter_events()
     assert len(dlq_list) == 1
     assert dlq_list[0].event_id == event.event_id
+
+
+def test_dispatcher_dlq_replay_recovers_event(tmp_path):
+    storage = WebhookStorage(tmp_path / "test.db")
+    calls = {"count": 0}
+
+    def handler(request: httpx.Request):
+        calls["count"] += 1
+        # First 2 attempts fail (into DLQ); subsequent replay attempt succeeds
+        if calls["count"] <= 2:
+            return httpx.Response(503, json={"error": "upstream unavailable"})
+        return httpx.Response(200, json={"status": "recovered"})
+
+    client = httpx.Client(transport=httpx.MockTransport(handler))
+    dispatcher = WebhookDispatcher(storage=storage, client=client)
+
+    event = WebhookEvent(
+        event_type="billing.retry",
+        target_url="http://mock.endpoint/webhook",
+        payload={"invoice_id": "inv_900"},
+        secret="replay_secret",
+        max_retries=2,
+        base_delay_sec=0.01,
+    )
+
+    assert dispatcher.dispatch(event) is False
+    assert len(storage.get_dead_letter_events()) == 1
+
+    # Unknown event returns False cleanly
+    assert dispatcher.replay_dead_letter("non-existent-id") is False
+
+    # Replay existing DLQ event and verify recovery clears DLQ
+    recovered = dispatcher.replay_dead_letter(event.event_id, secret_override="replay_secret")
+    assert recovered is True
+    assert len(storage.get_dead_letter_events()) == 0
+    assert storage.get_summary().get("DELIVERED") == 1
